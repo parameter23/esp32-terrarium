@@ -24,8 +24,19 @@
  * Der Hostname (Standard "terrarium") ist im Webinterface änderbar; danach startet das Board neu.
  *
  * Webinterface:  http://terrarium.local  bzw. IP-Adresse (siehe serieller Monitor)
- * Kommt kein WLAN zustande, öffnet das Board den Access-Point
- * "Terrarium" (Passwort AP_PASS aus secrets.h) unter http://192.168.4.1
+ *
+ * WLAN: Zugangsdaten werden im Webinterface eingestellt und im Flash gespeichert
+ *   (secrets.h liefert nur die Werte für den ersten Start). Neue Daten werden vor dem
+ *   Übernehmen getestet; schlägt die Verbindung fehl, bleibt das alte WLAN aktiv.
+ *   Ohne WLAN öffnet das Board nach 1 min den Access-Point "Terrarium-XXXX"
+ *   (XXXX = Ende der MAC-Adresse) mit Einrichtungsseite unter http://192.168.4.1.
+ *
+ * Zugangsschutz: optionales Passwort für das Webinterface (Benutzer "admin").
+ *   Passwort vergessen: Taster IO0 im laufenden Betrieb 10 s gedrückt halten (LED blinkt
+ *   schnell, danach Dauerlicht) oder im seriellen Monitor "reset-password" eingeben.
+ *   Das löscht das Webinterface-Passwort und setzt das Access-Point-Passwort auf AP_PASS
+ *   aus secrets.h zurück; alle anderen Einstellungen bleiben erhalten.
+ *   Weitere serielle Befehle: status, wifi-reset, help.
  *
  * Benötigte Bibliotheken: OneWire, DallasTemperature,
  *   Adafruit SHT31 Library (unterstützt SHT30)
@@ -33,6 +44,7 @@
 
 #include <WiFi.h>
 #include <WebServer.h>
+#include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <ArduinoOTA.h>
 #include <Preferences.h>
@@ -47,9 +59,11 @@
 // ------------------------------------------------------------------ Einstellungen
 // Zugangsdaten (WIFI_SSID, WIFI_PASS, AP_PASS, OTA_PASS) stehen in secrets.h –
 // Vorlage: secrets.example.h kopieren und anpassen. secrets.h wird nicht ins Git übernommen.
+// WLAN- und AP-Zugangsdaten sind nur Startwerte; geänderte Werte liegen im Flash.
 #include "secrets.h"
 const char* HOSTNAME_DEF = "terrarium";                 // Standard, im Webinterface änderbar
-const char* AP_SSID   = "Terrarium";
+const char* AP_PREFIX = "Terrarium-";                    // + letzte 4 Stellen der MAC
+const char* WEB_USER  = "admin";                          // Benutzer für das Webinterface
 const char* TZ_INFO   = "CET-1CEST,M3.5.0,M10.5.0/3";    // Deutschland inkl. Sommerzeit
 const char* NTP_1     = "pool.ntp.org";
 const char* NTP_2     = "ptbtime1.ptb.de";
@@ -57,6 +71,8 @@ const char* NTP_2     = "ptbtime1.ptb.de";
 const uint8_t RELAY_PIN[4]     = {32, 33, 25, 26};
 const bool    RELAY_ACTIVE_HIGH = true;
 const uint8_t LED_PIN          = 23;
+const uint8_t BUTTON_PIN       = 0;       // Taster IO0 (nur im laufenden Betrieb verwenden)
+const uint32_t BUTTON_RESET_MS = 10000;   // so lange halten zum Zurücksetzen der Passwörter
 const uint8_t ONEWIRE_PIN      = 4;
 const bool    ONEWIRE_INT_PULLUP = true;   // TEST: interner Pull-up (~45 kΩ) statt externem 4,7 kΩ – eigentlich zu schwach
 const uint8_t LEVEL_PIN        = 27;
@@ -197,6 +213,19 @@ bool otaStarted = false;
 uint32_t restartAt = 0;   // millis() für geplanten Neustart (nach Hostname-Änderung), 0 = keiner
 bool apActive   = false;
 
+// Netzwerk-Zugangsdaten (Preferences-Namespace "net"), Startwerte aus secrets.h
+String staSsid, staPass;   // WLAN
+String apSsid, apPass;     // eigener Access-Point
+String webPass;            // Webinterface, leer = kein Schutz
+DNSServer dns;             // beantwortet im AP-Betrieb alle Namen mit der eigenen IP (Einrichtungsseite)
+
+// WLAN-Wechsel: neue Daten erst testen, dann speichern
+enum WifiTest { WT_IDLE, WT_PENDING, WT_TESTING, WT_OK, WT_FAIL };
+WifiTest wtState = WT_IDLE;
+String   wtSsid, wtPass;
+uint32_t wtStart = 0;
+const uint32_t WT_TIMEOUT_MS = 20000;
+
 // ------------------------------------------------------------------ Hilfsfunktionen
 bool timeValid() {
   return time(nullptr) > 1700000000;   // nach Nov. 2023 = Zeit gesetzt
@@ -255,6 +284,7 @@ void copyText(char* dst, const String& src) {
 String jsonStr(const char* s) {
   String r = "\"";
   for (; *s; s++) {
+    if ((uint8_t)*s < 0x20) { char b[8]; snprintf(b, sizeof(b), "\\u%04x", *s); r += b; continue; }
     if (*s == '"' || *s == '\\') r += '\\';
     r += *s;
   }
@@ -607,28 +637,202 @@ void handleHistory() {
   if (start) server.sendContent((const char*)hist, start * sizeof(HistRec));
 }
 
+// ---- Netzwerk-Zugangsdaten
+void loadNet() {
+  prefs.begin("net", true);
+  staSsid = prefs.getString("ssid", WIFI_SSID);
+  staPass = prefs.getString("pass", WIFI_PASS);
+  apPass  = prefs.getString("appw", AP_PASS);
+  webPass = prefs.getString("webpw", "");
+  prefs.end();
+  char sfx[5];
+  uint64_t mac = ESP.getEfuseMac();                    // Byte 0 = erstes MAC-Byte
+  snprintf(sfx, sizeof(sfx), "%02X%02X", uint8_t(mac >> 32), uint8_t(mac >> 40));
+  apSsid = String(AP_PREFIX) + sfx;
+}
+
+void saveNet() {
+  prefs.begin("net", false);
+  prefs.putString("ssid", staSsid);
+  prefs.putString("pass", staPass);
+  prefs.putString("appw", apPass);
+  prefs.putString("webpw", webPass);
+  prefs.end();
+}
+
+void startAP();
+
+// Passwort vergessen: Webinterface-Passwort löschen, AP-Passwort auf Standard
+void resetPasswords() {
+  webPass = "";
+  apPass  = AP_PASS;
+  saveNet();
+  if (apActive) startAP();                             // AP mit Standardpasswort neu starten
+  Serial.println("Passwörter zurückgesetzt: Webinterface ohne Passwort, Access-Point-Passwort = Standard");
+}
+
+// ---- Zugangsschutz (HTTP Basic Auth, nur wenn ein Passwort gesetzt ist)
+bool authOK() {
+  if (!webPass.length() || server.authenticate(WEB_USER, webPass.c_str())) return true;
+  server.requestAuthentication(BASIC_AUTH, "Terrarium", "Anmeldung erforderlich");
+  return false;
+}
+
+std::function<void()> guard(void (*h)()) {
+  return [h] { if (authOK()) h(); };
+}
+
+// ---- WLAN-API
+const char* wtName() {
+  switch (wtState) {
+    case WT_PENDING: case WT_TESTING: return "testing";
+    case WT_OK:   return "ok";
+    case WT_FAIL: return "failed";
+    default:      return "idle";
+  }
+}
+
+void handleGetWifi() {
+  bool up = WiFi.status() == WL_CONNECTED;
+  String j = "{\"ssid\":" + jsonStr(staSsid.c_str()) + ",\"connected\":" + (up ? "true" : "false");
+  j += ",\"ip\":\"" + (up ? WiFi.localIP().toString() : String("")) + "\"";
+  j += ",\"rssi\":" + String(up ? WiFi.RSSI() : 0);
+  j += ",\"apActive\":" + String(apActive ? "true" : "false") + ",\"apSsid\":" + jsonStr(apSsid.c_str());
+  j += ",\"test\":\"" + String(wtName()) + "\",\"testSsid\":" + jsonStr(wtSsid.c_str());
+  j += ",\"auth\":" + String(webPass.length() ? "true" : "false") + ",\"user\":\"" + WEB_USER + "\"}";
+  server.send(200, "application/json", j);
+}
+
+void handlePostWifi() {
+  String ssid = server.arg("ssid"), pass = server.arg("pass");
+  if (ssid.length() < 1 || ssid.length() > 32) { server.send(400, "text/plain", "WLAN-Name: 1–32 Zeichen"); return; }
+  if (!pass.length() && ssid == staSsid) pass = staPass;   // Passwort unverändert lassen
+  if (pass.length() && (pass.length() < 8 || pass.length() > 63)) {
+    server.send(400, "text/plain", "WLAN-Passwort: 8–63 Zeichen (leer = offenes WLAN)"); return;
+  }
+  if (wtState == WT_PENDING || wtState == WT_TESTING) { server.send(409, "text/plain", "Test läuft bereits"); return; }
+  wtSsid = ssid; wtPass = pass;
+  wtState = WT_PENDING;                    // Wechsel erst nach dem Senden der Antwort
+  wtStart = millis();
+  handleGetWifi();
+}
+
+void handleScan() {
+  if (server.hasArg("start")) { WiFi.scanDelete(); WiFi.scanNetworks(true); }
+  int n = WiFi.scanComplete();
+  if (n == WIFI_SCAN_FAILED) { WiFi.scanNetworks(true); n = WIFI_SCAN_RUNNING; }
+  if (n < 0) { server.send(200, "application/json", "{\"running\":true}"); return; }
+  // je SSID nur das stärkste Netz, nach Signalstärke sortiert
+  int idx[n]; int m = 0;
+  for (int i = 0; i < n; i++) {
+    if (!WiFi.SSID(i).length()) continue;
+    int k = 0;
+    for (; k < m; k++) if (WiFi.SSID(idx[k]) == WiFi.SSID(i)) break;
+    if (k < m) { if (WiFi.RSSI(i) > WiFi.RSSI(idx[k])) idx[k] = i; }
+    else idx[m++] = i;
+  }
+  for (int a = 1; a < m; a++)
+    for (int b = a; b > 0 && WiFi.RSSI(idx[b]) > WiFi.RSSI(idx[b - 1]); b--) { int t = idx[b]; idx[b] = idx[b - 1]; idx[b - 1] = t; }
+  String j = "{\"running\":false,\"nets\":[";
+  for (int k = 0; k < m && k < 25; k++) {
+    if (k) j += ",";
+    j += "{\"ssid\":" + jsonStr(WiFi.SSID(idx[k]).c_str()) + ",\"rssi\":" + WiFi.RSSI(idx[k]) +
+         ",\"open\":" + (WiFi.encryptionType(idx[k]) == WIFI_AUTH_OPEN ? "true" : "false") + "}";
+  }
+  j += "]}";
+  WiFi.scanDelete();
+  server.send(200, "application/json", j);
+}
+
+void handlePostAuth() {
+  if (server.hasArg("webpw")) {
+    String w = server.arg("webpw");
+    if (w.length() && (w.length() < 4 || w.length() > 63)) { server.send(400, "text/plain", "Passwort: 4–63 Zeichen"); return; }
+    webPass = w;
+  }
+  if (server.hasArg("appw") && server.arg("appw").length()) {
+    String a = server.arg("appw");
+    if (a.length() < 8 || a.length() > 63) { server.send(400, "text/plain", "Access-Point-Passwort: 8–63 Zeichen"); return; }
+    apPass = a;
+    if (apActive) startAP();
+  }
+  saveNet();
+  Serial.println("Zugangsdaten geändert");
+  handleGetWifi();
+}
+
 void setupWeb() {
-  server.on("/", HTTP_GET, [] { server.send_P(200, "text/html; charset=utf-8", INDEX_HTML); });
-  server.on("/api/status", HTTP_GET, handleStatus);
-  server.on("/api/config", HTTP_GET, handleGetConfig);
-  server.on("/api/config", HTTP_POST, handlePostConfig);
-  server.on("/api/override", HTTP_POST, handleOverride);
-  server.on("/api/time", HTTP_POST, handleSetTime);
-  server.on("/api/history", HTTP_GET, handleHistory);
-  server.onNotFound([] { server.send(404, "text/plain", "Nicht gefunden"); });
+  server.on("/", HTTP_GET, guard([] { server.send_P(200, "text/html; charset=utf-8", INDEX_HTML); }));
+  server.on("/api/status", HTTP_GET, guard(handleStatus));
+  server.on("/api/config", HTTP_GET, guard(handleGetConfig));
+  server.on("/api/config", HTTP_POST, guard(handlePostConfig));
+  server.on("/api/override", HTTP_POST, guard(handleOverride));
+  server.on("/api/time", HTTP_POST, guard(handleSetTime));
+  server.on("/api/history", HTTP_GET, guard(handleHistory));
+  server.on("/api/wifi", HTTP_GET, guard(handleGetWifi));
+  server.on("/api/wifi", HTTP_POST, guard(handlePostWifi));
+  server.on("/api/scan", HTTP_GET, guard(handleScan));
+  server.on("/api/auth", HTTP_POST, guard(handlePostAuth));
+  server.onNotFound([] {
+    // Einrichtungsseite: im AP-Betrieb fremde Adressen (Handy-Verbindungstest) auf das Webinterface umleiten
+    if (apActive && server.client().localIP() == WiFi.softAPIP() && server.hostHeader() != WiFi.softAPIP().toString()) {
+      server.sendHeader("Location", "http://" + WiFi.softAPIP().toString() + "/");
+      server.send(302, "text/plain", "");
+      return;
+    }
+    server.send(404, "text/plain", "Nicht gefunden");
+  });
   server.begin();
 }
 
 // ------------------------------------------------------------------ WLAN
+uint32_t staRetryAt = 0;   // letzter Verbindungsversuch im AP-Betrieb
+
 void startAP() {
+  if (apActive) { dns.stop(); WiFi.softAPdisconnect(false); }
   WiFi.mode(WIFI_AP_STA);
-  WiFi.softAP(AP_SSID, AP_PASS);
+  WiFi.setAutoReconnect(false);             // Verbindungsversuche stören den AP – nur gelegentlich (s. u.)
+  WiFi.softAP(apSsid.c_str(), apPass.c_str());
+  dns.start(53, "*", WiFi.softAPIP());
   apActive = true;
-  Serial.printf("Access-Point \"%s\" aktiv: http://%s\n", AP_SSID, WiFi.softAPIP().toString().c_str());
+  staRetryAt = millis();
+  Serial.printf("Access-Point \"%s\" aktiv: http://%s\n", apSsid.c_str(), WiFi.softAPIP().toString().c_str());
+}
+
+void stopAP() {
+  dns.stop();
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  apActive = false;
+  Serial.println("Access-Point abgeschaltet");
 }
 
 void handleWifi() {
+  // WLAN-Wechsel testen
+  if (wtState == WT_PENDING && millis() - wtStart >= 500) {          // Antwort ist raus
+    Serial.printf("Teste WLAN \"%s\" …\n", wtSsid.c_str());
+    WiFi.disconnect();
+    WiFi.begin(wtSsid.c_str(), wtPass.c_str());
+    wtState = WT_TESTING;
+    wtStart = millis();
+  }
   bool up = WiFi.status() == WL_CONNECTED;
+  if (wtState == WT_TESTING) {
+    if (up && WiFi.SSID() == wtSsid && millis() - wtStart > 1000) {
+      staSsid = wtSsid; staPass = wtPass;
+      saveNet();
+      wtState = WT_OK;
+      Serial.printf("WLAN \"%s\" verbunden und gespeichert: %s\n", staSsid.c_str(), WiFi.localIP().toString().c_str());
+    } else if (millis() - wtStart > WT_TIMEOUT_MS) {
+      wtState = WT_FAIL;
+      Serial.printf("WLAN \"%s\" fehlgeschlagen – zurück zu \"%s\"\n", wtSsid.c_str(), staSsid.c_str());
+      WiFi.disconnect();
+      WiFi.begin(staSsid.c_str(), staPass.c_str());
+      staRetryAt = millis();
+    }
+  }
+  bool testing = wtState == WT_PENDING || wtState == WT_TESTING;
   if (up && !otaStarted) {
     Serial.printf("WLAN verbunden: http://%s  bzw. http://%s.local\n", WiFi.localIP().toString().c_str(), cfg.host);
     ArduinoOTA.setHostname(cfg.host);
@@ -638,16 +842,66 @@ void handleWifi() {
     MDNS.addService("http", "tcp", 80);
     otaStarted = true;
   }
-  if (up && apActive) {                       // WLAN wieder da – Access-Point abschalten
-    WiFi.softAPdisconnect(true);
-    WiFi.mode(WIFI_STA);
-    apActive = false;
-  }
+  // WLAN seit 1 min stabil – Access-Point abschalten (Zeit, um im AP das Ergebnis zu sehen)
+  static uint32_t upSince = 0;
+  if (!up) upSince = 0;
+  else if (!upSince) upSince = millis() | 1;
+  if (up && apActive && !testing && millis() - upSince > 60000) stopAP();
   static uint32_t downSince = 0;
-  if (up) downSince = 0;
-  else if (!downSince) downSince = millis();
+  if (up || testing) downSince = 0;
+  else if (!downSince) downSince = millis() | 1;
   else if (!apActive && millis() - downSince > 60000) startAP();   // 1 min ohne WLAN
+  // im AP-Betrieb alle 3 min einen Verbindungsversuch, aber nicht, solange jemand am AP hängt
+  if (apActive && !up && !testing && millis() - staRetryAt > 180000) {
+    staRetryAt = millis();
+    if (WiFi.softAPgetStationNum() == 0) WiFi.begin(staSsid.c_str(), staPass.c_str());
+  }
+  if (apActive) dns.processNextRequest();
   if (otaStarted) ArduinoOTA.handle();
+}
+
+// ------------------------------------------------------------------ Taster / serielle Befehle
+bool btnResetDone = false;
+uint32_t btnSince = 0;
+
+void handleButton() {
+  static bool armed = false;               // erst nach dem Loslassen scharf (nicht beim Booten gedrückt)
+  bool pressed = digitalRead(BUTTON_PIN) == LOW;
+  if (!pressed) { armed = true; btnSince = 0; btnResetDone = false; return; }
+  if (!armed) return;
+  if (!btnSince) btnSince = millis() | 1;
+  if (!btnResetDone && millis() - btnSince >= BUTTON_RESET_MS) {
+    Serial.println("Taster IO0 10 s gedrückt");
+    resetPasswords();
+    btnResetDone = true;
+  }
+}
+
+void handleSerial() {
+  static String line;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c != '\n' && c != '\r') { if (line.length() < 64) line += c; continue; }
+    line.trim();
+    if (!line.length()) continue;
+    if (line == "reset-password") resetPasswords();
+    else if (line == "wifi-reset") {
+      prefs.begin("net", false); prefs.remove("ssid"); prefs.remove("pass"); prefs.end();
+      staSsid = WIFI_SSID; staPass = WIFI_PASS;
+      Serial.printf("WLAN-Daten gelöscht, verwende Standard \"%s\" aus secrets.h\n", staSsid.c_str());
+      WiFi.disconnect();
+      WiFi.begin(staSsid.c_str(), staPass.c_str());
+    } else if (line == "status") {
+      Serial.printf("Hostname %s, WLAN \"%s\" %s, IP %s, AP %s (\"%s\"), Webinterface-Passwort %s\n",
+                    cfg.host, staSsid.c_str(), WiFi.status() == WL_CONNECTED ? "verbunden" : "getrennt",
+                    WiFi.localIP().toString().c_str(), apActive ? "aktiv" : "aus", apSsid.c_str(),
+                    webPass.length() ? "gesetzt" : "keins");
+    } else {
+      Serial.println("Befehle: status, reset-password (Webinterface-Passwort löschen, AP-Passwort auf Standard),"
+                     " wifi-reset (WLAN-Daten aus secrets.h verwenden), help");
+    }
+    line = "";
+  }
 }
 
 // ------------------------------------------------------------------ Setup / Loop
@@ -655,11 +909,13 @@ void setup() {
   for (int i = 0; i < 4; i++) { pinMode(RELAY_PIN[i], OUTPUT); writeRelay(i, false); }
   pinMode(LED_PIN, OUTPUT);
   pinMode(LEVEL_PIN, INPUT_PULLUP);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
   Serial.begin(115200);
   delay(200);
   Serial.println("\nTerrarium-Steuerung");
 
   loadConfig();
+  loadNet();
   fsOk = LittleFS.begin(true);              // formatiert beim ersten Start
   loadHistory();
   Serial.printf("Verlauf: %s\n", !fsOk ? "Dateisystem-Fehler" : histLast ? "geladen" : "leer");
@@ -676,7 +932,7 @@ void setup() {
   WiFi.setHostname(cfg.host);             // ab Core 3.x vor WiFi.mode() setzen, sonst "esp32-XXXXXX"
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  WiFi.begin(staSsid.c_str(), staPass.c_str());
   configTzTime(TZ_INFO, NTP_1, NTP_2);
 
   uint32_t t0 = millis();
@@ -690,6 +946,8 @@ void setup() {
 void loop() {
   server.handleClient();
   handleWifi();
+  handleButton();
+  handleSerial();
 
   if (restartAt && (int32_t)(millis() - restartAt) >= 0) {
     histDirty = true;
@@ -714,8 +972,10 @@ void loop() {
     control();
   }
 
-  // Status-LED: Dauerlicht = WLAN ok, Blinken = Wassermangel, aus = kein WLAN
+  // Status-LED: Dauerlicht = WLAN ok, Blinken = Wassermangel, aus = kein WLAN;
+  // Taster IO0 gehalten: schnelles Blinken, nach dem Zurücksetzen Dauerlicht
   bool led = waterLow ? (millis() / 300) % 2 : WiFi.status() == WL_CONNECTED;
+  if (btnSince && millis() - btnSince > 500) led = btnResetDone ? true : (millis() / 80) % 2;
   digitalWrite(LED_PIN, led);
   delay(2);
 }
@@ -752,9 +1012,11 @@ h1{font-size:22px;margin:4px 0 2px}#desc{color:var(--mut);font-size:15px;margin-
 .seg button.sel{background:var(--acc);color:#fff}
 table{width:100%;border-collapse:collapse}td,th{padding:5px 4px;text-align:left}
 th{font-weight:500;color:var(--mut);font-size:12px}
-input[type=time],input[type=number],input[type=text]{font:inherit;padding:5px 6px;border:1px solid var(--line);border-radius:6px;
+input[type=time],input[type=number],input[type=text],input[type=password],select{font:inherit;padding:5px 6px;border:1px solid var(--line);border-radius:6px;
 background:var(--bg);color:var(--fg);width:100%;max-width:120px}
-input[type=text]{max-width:260px}
+input[type=text],input[type=password],select{max-width:260px}
+.hint{font-size:12px;color:var(--mut);margin-top:6px}.nmsg{color:var(--mut);margin-top:10px;min-height:1.4em}
+.nst{margin-bottom:6px}.nst b.ok{color:var(--acc)}
 input[type=checkbox]{width:18px;height:18px;accent-color:var(--acc)}
 .row{display:flex;gap:16px;flex-wrap:wrap;align-items:end}.row label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--mut)}
 .chk{display:flex;gap:8px;align-items:center;margin-top:8px}
@@ -835,6 +1097,29 @@ pattern="[A-Za-z0-9]([A-Za-z0-9\-]*[A-Za-z0-9])?" title="a–z, 0–9 und - (nic
 <label class="chk"><input type="checkbox" name="lowBlocksHeat">Wasserheizung sperren</label>
 <div style="margin-top:18px"><button class="btn">Speichern</button><span id="msg"></span></div>
 </form>
+
+<div class="card" id="net"><h2>WLAN &amp; Zugang</h2>
+<div class="nst" id="nst">–</div>
+<h3>WLAN wechseln</h3>
+<div class="row"><label>Netzwerk<select id="nsel" onchange="if(this.value)$('nssid').value=this.value"><option value="">– erst suchen –</option></select></label>
+<button type="button" class="btn sec" id="nscan" onclick="scan()">Suchen</button></div>
+<div class="row" style="margin-top:8px"><label>WLAN-Name<input type="text" id="nssid" maxlength="32" autocapitalize="off" spellcheck="false"></label>
+<label>WLAN-Passwort<input type="password" id="npass" maxlength="63" placeholder="unverändert" autocomplete="new-password"></label></div>
+<div style="margin-top:12px"><button type="button" class="btn" onclick="wifiSave()">Verbinden</button></div>
+<div class="nmsg" id="nmsg"></div>
+<div class="hint">Das Board testet die neuen Daten bis zu 20 s lang. Klappt die Verbindung nicht, bleibt es im bisherigen WLAN.
+Nach einem Wechsel ist es unter <span class="hn">…</span>.local im neuen WLAN erreichbar – diese Seite verliert dann ggf. die Verbindung.
+Ohne WLAN öffnet es nach 1 min den Access-Point <b id="napn">…</b> mit dieser Seite unter http://192.168.4.1.</div>
+<h3>Zugangsschutz</h3>
+<div class="row"><label>Webinterface-Passwort (Benutzer „admin“)<input type="password" id="nweb" maxlength="63" placeholder="neues Passwort" autocomplete="new-password"></label>
+<label>wiederholen<input type="password" id="nweb2" maxlength="63" autocomplete="new-password"></label></div>
+<div class="row" style="margin-top:8px"><label>Access-Point-Passwort<input type="password" id="nap" maxlength="63" placeholder="unverändert" autocomplete="new-password"></label></div>
+<div style="margin-top:12px;display:flex;gap:10px;flex-wrap:wrap"><button type="button" class="btn" onclick="authSave(false)">Passwörter speichern</button>
+<button type="button" class="btn sec" id="nrm" onclick="authSave(true)">Webinterface-Passwort entfernen</button></div>
+<div class="nmsg" id="amsg"></div>
+<div class="hint">Passwort vergessen? Taster <b>IO0</b> auf dem Board im laufenden Betrieb 10 s gedrückt halten, bis die LED nach schnellem Blinken dauerhaft leuchtet
+(nicht beim Einschalten drücken). Das entfernt das Webinterface-Passwort und setzt das Access-Point-Passwort auf den Standard zurück; alle anderen Einstellungen bleiben erhalten.</div>
+</div>
 </main>
 <script>
 const $=id=>document.getElementById(id),F=$('f');
@@ -894,6 +1179,41 @@ $('outs').innerHTML=s.relays.map((r,i)=>`<div class="out"><span class="dot${r.on
 <div class="seg">${MODES.map((m,j)=>`<button class="${r.mode==j?'sel':''}" onclick="override(${i},${j})">${m}</button>`).join('')}</div></div>`).join('');
 const ns=s.timeValid?s.sod:-1;if(ns!=sod){sod=ns;plan()}}catch(_){$('clock').textContent='Verbindung unterbrochen'}}
 loadCfg();poll();setInterval(poll,3000);
+// ---------------------------------------------------------------- WLAN & Zugang
+let NW=null,wtTimer=null;
+const esc=t=>String(t).replace(/[&<>\x22]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\x22':'&quot;'})[c]);
+async function loadNet(){try{NW=await(await fetch('/api/wifi')).json();
+$('nst').innerHTML=(NW.connected?`WLAN: <b class="ok">verbunden</b> mit <b>${esc(NW.ssid)}</b> · ${NW.ip} · ${NW.rssi} dBm`
+:`WLAN: <b class="bad">nicht verbunden</b> (${esc(NW.ssid)})`)+(NW.apActive?` · Access-Point <b>${esc(NW.apSsid)}</b> aktiv`:'')
++` · Webinterface-Passwort: ${NW.auth?'gesetzt':'<span class="bad">keins</span>'}`;
+$('napn').textContent=NW.apSsid;$('nrm').style.display=NW.auth?'':'none';
+if(!$('nssid').value)$('nssid').value=NW.ssid;
+const t=NW.test,m=$('nmsg');
+if(t=='testing'){m.textContent=`Verbinde mit „${NW.testSsid}“ …`;if(!wtTimer)wtTimer=setInterval(loadNet,2000)}
+else{if(wtTimer){clearInterval(wtTimer);wtTimer=null;
+m.textContent=t=='ok'?`Verbunden mit „${NW.ssid}“ (${NW.ip}) – gespeichert ✓`:t=='failed'?`Verbindung mit „${NW.testSsid}“ fehlgeschlagen – bisheriges WLAN bleibt aktiv.`:''}}
+}catch(_){if(wtTimer)$('nmsg').textContent='Verbindung zum Board unterbrochen – es wechselt vermutlich gerade das WLAN. Bitte unter der neuen Adresse öffnen.'}}
+document.querySelectorAll('.hn').forEach(e=>e.textContent=location.hostname.endsWith('.local')?location.hostname.slice(0,-6):'hostname');
+async function scan(){const b=$('nscan'),sel=$('nsel');b.disabled=true;b.textContent='Suche …';
+try{let r=await(await fetch('/api/scan?start=1')).json();
+for(let i=0;r.running&&i<20;i++){await new Promise(z=>setTimeout(z,1000));r=await(await fetch('/api/scan')).json()}
+sel.innerHTML=r.nets&&r.nets.length?'<option value="">– Netzwerk wählen –</option>'+r.nets.map(n=>`<option value="${esc(n.ssid)}">${esc(n.ssid)} (${n.rssi} dBm${n.open?', offen':''})</option>`).join('')
+:'<option value="">keine Netzwerke gefunden</option>'}catch(_){sel.innerHTML='<option value="">Fehler bei der Suche</option>'}
+b.disabled=false;b.textContent='Suchen'}
+async function post(url,data,msg){const r=await fetch(url,{method:'POST',body:new URLSearchParams(data)});
+if(!r.ok){$(msg).textContent=await r.text()||'Fehler';return null}return r.json()}
+async function wifiSave(){const ssid=$('nssid').value.trim(),pass=$('npass').value;
+if(!ssid){$('nmsg').textContent='Bitte WLAN-Name angeben';return}
+if(ssid!=NW.ssid&&!pass&&!confirm(`„${ssid}“ ohne Passwort (offenes WLAN) verbinden?`))return;
+if(await post('/api/wifi',{ssid,pass},'nmsg')){$('npass').value='';loadNet()}}
+async function authSave(rm){const w=$('nweb').value,w2=$('nweb2').value,ap=$('nap').value,d={};
+if(rm){if(!confirm('Webinterface-Passwort entfernen? Dann kann jeder im Netz die Steuerung bedienen.'))return;d.webpw=''}
+else{if(w||w2){if(w!=w2){$('amsg').textContent='Passwörter stimmen nicht überein';return}d.webpw=w}
+if(ap)d.appw=ap;if(!Object.keys(d).length){$('amsg').textContent='Nichts geändert';return}}
+const r=await post('/api/auth',d,'amsg');if(!r)return;$('nweb').value=$('nweb2').value=$('nap').value='';
+if('webpw' in d&&d.webpw){$('amsg').textContent='Gespeichert ✓ – Seite wird neu geladen, bitte mit „admin“ und dem neuen Passwort anmelden.';setTimeout(()=>location.reload(),2500)}
+else{$('amsg').textContent='Gespeichert ✓';loadNet()}}
+loadNet();setInterval(()=>{if(!wtTimer)loadNet()},15000);
 // ---------------------------------------------------------------- Verlauf
 const RANGES=[[6,'6 h'],[24,'24 h'],[48,'48 h'],[120,'5 Tage']];
 const LANES=[['Licht','--light'],['Heizung','--heat'],['Lüftung','--vent'],['Regen','--rain']];

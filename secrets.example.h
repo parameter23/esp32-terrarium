@@ -1,4 +1,5 @@
 // Vorlage: als secrets.h kopieren und eigene Zugangsdaten eintragen.
+// WLAN- und AP-Daten sind nur Startwerte – im Webinterface änderbar, dann im Flash gespeichert.
 #pragma once
 const char* WIFI_SSID = "MeinWLAN";
 const char* WIFI_PASS = "MeinWLANPasswort";

@@ -17,7 +17,7 @@ Steuerung für ein Terrarium auf Basis des **ESP32_Relay X4 v1.1** (ESP32 mit vi
 - **Sicherheit:** Bei Wassermangel lassen sich Regen und Heizung sperren. Der Schwimmerschalter ist fail-safe: Ein Kabelbruch wird als Wassermangel gemeldet.
 - **Webinterface:** Messwerte, Schaltzustände, Handbetrieb (Auto/Ein/Aus), Tagesplan, Verlauf der letzten 5 Tage als Diagramm sowie alle Einstellungen.
 - **Verlauf:** Alle 5 Minuten ein Messpunkt, im RAM gehalten und stündlich im Flash (LittleFS) gesichert.
-- **Netzwerk:** Uhrzeit per NTP (mit Sommerzeit). Hostname und eine Beschreibung (max. 20 Zeichen) sind im Webinterface einstellbar. Ohne WLAN öffnet das Board einen eigenen Access-Point „Terrarium“ (http://192.168.4.1). Updates gehen auch per OTA über WLAN.
+- **Netzwerk:** Uhrzeit per NTP (mit Sommerzeit). Hostname und eine Beschreibung (max. 20 Zeichen) sind im Webinterface einstellbar. Updates gehen auch per OTA über WLAN.
 
 ## Verdrahtung
 
@@ -31,12 +31,20 @@ Steuerung für ein Terrarium auf Basis des **ESP32_Relay X4 v1.1** (ESP32 mit vi
 ## Installation
 
 1. Benötigte Bibliotheken installieren: **OneWire**, **DallasTemperature**, **Adafruit SHT31 Library**. Board-Paket: esp32 (getestet mit Core 3.3.12).
-2. `secrets.example.h` nach `secrets.h` kopieren und WLAN- sowie OTA-Zugangsdaten eintragen.
+2. `secrets.example.h` nach `secrets.h` kopieren und WLAN- sowie OTA-Zugangsdaten eintragen. Die WLAN-Daten sind nur Startwerte, später lässt sich das WLAN im Webinterface wechseln.
 3. Kompilieren und hochladen, z. B. mit arduino-cli:
    ```sh
    arduino-cli compile --fqbn esp32:esp32:esp32 --upload -p /dev/ttyUSB0 .
    ```
 4. Im Browser `http://terrarium.local` öffnen. Die IP-Adresse steht alternativ im seriellen Monitor (115200 Baud).
+
+## WLAN und Zugangsschutz
+
+- **WLAN wechseln:** Im Webinterface unter „WLAN & Zugang“ nach Netzwerken suchen, eines auswählen und das Passwort eingeben. Das Board testet die neuen Daten bis zu 20 s lang. Nur bei Erfolg werden sie gespeichert, sonst bleibt das bisherige WLAN aktiv. Die Daten liegen im Flash und überstehen Firmware-Updates.
+- **Ohne WLAN**, zum Beispiel nach einem Umzug: Nach 1 min öffnet das Board den Access-Point **„Terrarium-XXXX“** (XXXX = Ende der MAC-Adresse, Passwort = `AP_PASS`). Nach dem Verbinden öffnet sich auf dem Handy automatisch die Einrichtungsseite, sonst http://192.168.4.1 aufrufen. Dort das neue WLAN einstellen. Der Access-Point schaltet sich 1 min nach erfolgreicher Verbindung ab. Die Steuerung läuft die ganze Zeit weiter.
+- **Webinterface-Passwort:** optional, Benutzer `admin`. Es schützt alle Seiten. Die Übertragung erfolgt unverschlüsselt per HTTP Basic Auth und ist deshalb nur für das Heimnetz gedacht.
+- **Passwort vergessen:** Den Taster **IO0** auf dem Board **im laufenden Betrieb** 10 s gedrückt halten. Die LED blinkt erst schnell und leuchtet dann dauerhaft. Das entfernt das Webinterface-Passwort und setzt das Access-Point-Passwort auf `AP_PASS` zurück. Alle anderen Einstellungen bleiben erhalten. IO0 **nicht beim Einschalten** gedrückt halten, sonst startet das Board im Programmiermodus.
+- **Serieller Monitor** (115200 Baud): `status`, `reset-password` (wie der Taster), `wifi-reset` (WLAN-Daten aus `secrets.h` verwenden), `help`.
 
 ## Lizenz
 
