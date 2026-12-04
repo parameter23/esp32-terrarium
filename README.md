@@ -37,3 +37,7 @@ Steuerung für ein Terrarium auf Basis des **ESP32_Relay X4 v1.1** (ESP32 mit vi
    arduino-cli compile --fqbn esp32:esp32:esp32 --upload -p /dev/ttyUSB0 .
    ```
 4. Im Browser `http://terrarium.local` öffnen. Die IP-Adresse steht alternativ im seriellen Monitor (115200 Baud).
+
+## Lizenz
+
+MIT – siehe [LICENSE](LICENSE).
