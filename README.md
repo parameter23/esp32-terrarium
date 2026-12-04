@@ -2,7 +2,7 @@
 
 Steuerung für ein Terrarium auf Basis des **ESP32_Relay X4 v1.1** (ESP32 mit vier Relais) und einem Webinterface im Browser.
 
-![ESP32_Relay X4 v1.1](ESP32_Relay-x4_V1.1-303E32AC411.DEeyMvMD_Z2doBXx.webp)
+![ESP32_Relay X4 v1.1](esp32-relayx4.webp)
 
 ## Funktionen
 
@@ -27,6 +27,13 @@ Steuerung für ein Terrarium auf Basis des **ESP32_Relay X4 v1.1** (ESP32 mit vi
 | DS18B20 | GPIO4, 4,7 kΩ Pull-up nach 3,3 V |
 | Schwimmerschalter | GPIO27 gegen GND (geschlossen = Wasser OK) |
 | Status-LED | GPIO23: Dauerlicht = WLAN ok, Blinken = Wassermangel |
+
+### Spannungsregler für die Pumpe
+
+Die Kreiselpumpe für den Filter hängt über einen einstellbaren LM317-Regler an 12 V. Mit dem Trimmer P1 lässt sich die Pumpenspannung einstellen.
+Der ElKo C2 sorgt für eine hohe Anfangsspannung, die nach ca. einer Sekunde auf einen einstellbaren Wert absinkt. Dadurch lassen sich die Billigen Kreiselpumpen sehr leise betreiben und und laufen auch bei niedriger Spannung sicher an. 
+
+![Spannungsregler für die Pumpe (LM317)](Spannungsregler_Pumpe.png)
 
 ## Installation
 
