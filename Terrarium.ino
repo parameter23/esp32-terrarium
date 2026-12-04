@@ -18,8 +18,8 @@
  * Verlauf: alle 5 Minuten ein Eintrag (Messwerte + Schaltzustände), 5 Tage im RAM,
  *   stündlich im Flash (LittleFS, Partition "spiffs") gesichert.
  *
- * Eine Beschreibung (max. 20 Zeichen) ist im Webinterface einstellbar und
- *   erscheint im Browsertitel und unter der Überschrift.
+ * Der Hostname dient im Webinterface als Überschrift und Browsertitel; eine
+ *   Beschreibung (max. 20 Zeichen) ist einstellbar und erscheint darunter bzw. im Titel.
  *
  * Der Hostname (Standard "terrarium") ist im Webinterface änderbar; danach startet das Board neu.
  *
@@ -783,7 +783,7 @@ padding:6px 9px;font-size:12px;line-height:1.5;display:none;white-space:nowrap;b
 .legend i{display:inline-block;width:16px;height:3px;border-radius:2px;vertical-align:middle;margin-right:5px}
 .empty{color:var(--mut);padding:28px 0;text-align:center;font-size:13px}
 </style></head><body><main>
-<h1>Terrarium</h1><div id="desc"></div><div class="sub" id="clock">–</div>
+<h1 id="title">Terrarium</h1><div id="desc"></div><div class="sub" id="clock">–</div>
 <div class="warn" id="notime">Keine Uhrzeit verfügbar (kein Internet?). Zeitpläne sind inaktiv.
 <button class="btn sec" onclick="setTime()">Uhrzeit vom Browser übernehmen</button></div>
 
@@ -845,9 +845,9 @@ function slotRows(k,unit){let h='';for(let i=0;i<4;i++)h+=`<tr><td><input type="
 <td><input type="time" name="${k}${i}s"></td><td><input type="number" name="${k}${i}d" min="1" max="${k=='r'?3600:86400}"></td></tr>`;
 $(k=='r'?'rain':'vent').innerHTML=h}
 slotRows('r','s');slotRows('v','s');
-function showDesc(d){$('desc').textContent=d;document.title='Terrarium'+(d?' – '+d:'')}
+function showHead(h,d){$('title').textContent=h;$('desc').textContent=d;document.title=h+(d?' – '+d:'')}
 async function loadCfg(){const c=await(await fetch('/api/config')).json();
-F.tdesc.value=c.desc;showDesc(c.desc);F.host.value=c.host;$('hostp').textContent=c.host;
+F.tdesc.value=c.desc;showHead(c.host,c.desc);F.host.value=c.host;$('hostp').textContent=c.host;
 F.nightEn.checked=c.nightEn;F.nightStart.value=c.nightStart;F.nightEnd.value=c.nightEnd;F.nightSet.value=c.nightSet;
 F.lightOn.value=c.lightOn;F.lightOff.value=c.lightOff;
 c.rain.forEach((s,i)=>{F['r'+i+'e'].checked=s.en;F['r'+i+'s'].value=s.start;F['r'+i+'d'].value=s.dur});
